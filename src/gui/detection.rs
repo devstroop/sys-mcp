@@ -211,9 +211,22 @@ fn iou(a: &(f32, f32, f32, f32, f32, usize), b: &(f32, f32, f32, f32, f32, usize
     inter / (area_a + area_b - inter + 1e-6)
 }
 
-pub fn detect_objects(screenshot: &super::types::Screenshot) -> Result<DetectionResult, String> {
-    let model_path = ensure_model()?;
+static DETECTION_MODEL: std::sync::OnceLock<TypedRunnableModel<TypedModel>> =
+    std::sync::OnceLock::new();
+static DETECTION_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+fn get_model() -> Result<&'static TypedRunnableModel<TypedModel>, String> {
+    if let Some(m) = DETECTION_MODEL.get() {
+        return Ok(m);
+    }
+    let _guard = DETECTION_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = DETECTION_MODEL.get() {
+        return Ok(m);
+    }
+
+    let model_path = ensure_model()?;
     let model = tract_onnx::onnx()
         .model_for_path(model_path)
         .map_err(|e| format!("load model: {e}"))?
@@ -229,6 +242,15 @@ pub fn detect_objects(screenshot: &super::types::Screenshot) -> Result<Detection
         .map_err(|e| format!("optimize: {e}"))?
         .into_runnable()
         .map_err(|e| format!("make runnable: {e}"))?;
+
+    let _ = DETECTION_MODEL.set(model);
+    DETECTION_MODEL
+        .get()
+        .ok_or_else(|| "detection model init failed unexpectedly".to_string())
+}
+
+pub fn detect_objects(screenshot: &super::types::Screenshot) -> Result<DetectionResult, String> {
+    let model = get_model()?;
 
     let img =
         image::load_from_memory(&screenshot.data).map_err(|e| format!("decode image: {e}"))?;
@@ -246,8 +268,12 @@ pub fn detect_objects(screenshot: &super::types::Screenshot) -> Result<Detection
         .and_then(|plain| plain.to_array_view::<f32>())
         .map_err(|e| format!("output view: {e}"))?;
 
-    let num_detections = output.shape()[2] as usize;
-    let num_classes = output.shape()[1] as usize - 4;
+    let shape = output.shape();
+    if shape.len() < 3 || shape[1] <= 4 {
+        return Err(format!("unexpected detection output shape: {shape:?}"));
+    }
+    let num_detections = shape[2];
+    let num_classes = shape[1] - 4;
 
     let mut candidates: Vec<(f32, f32, f32, f32, f32, usize)> = Vec::new();
 
@@ -290,8 +316,10 @@ pub fn detect_objects(screenshot: &super::types::Screenshot) -> Result<Detection
         .map(|(x1, y1, x2, y2, score, class_id)| {
             let x = ((x1 / scale).max(0.0).min(orig_w as f32)) as i32;
             let y = ((y1 / scale).max(0.0).min(orig_h as f32)) as i32;
-            let w = (((x2 - x1) / scale).max(1.0).min(orig_w as f32)) as i32;
-            let h = (((y2 - y1) / scale).max(1.0).min(orig_h as f32)) as i32;
+            let x2_c = ((x2 / scale).max(0.0).min(orig_w as f32)) as i32;
+            let y2_c = ((y2 / scale).max(0.0).min(orig_h as f32)) as i32;
+            let w = (x2_c - x).max(1);
+            let h = (y2_c - y).max(1);
             Detection {
                 label: COCO_LABELS.get(class_id).unwrap_or(&"unknown").to_string(),
                 confidence: score,
