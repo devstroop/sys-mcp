@@ -52,6 +52,8 @@ pub fn download_verified(url: &str, dest: &Path, label: &str) -> Result<(), Stri
     ))
 }
 
+static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Sibling temp file for the download. Same directory as the destination so
 /// the final `rename` stays within one filesystem and is therefore atomic.
 ///
@@ -62,8 +64,10 @@ pub fn temp_path(dest: &Path) -> std::path::PathBuf {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "download".to_string());
-    // pid-scoped so two processes downloading the same asset cannot collide.
-    name.push_str(&format!(".{}.part", std::process::id()));
+    // pid + sequence-scoped so concurrent processes or threads downloading the
+    // same asset cannot collide on the .part file.
+    let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    name.push_str(&format!(".{}.{}.part", std::process::id(), seq));
     dest.with_file_name(name)
 }
 
