@@ -377,13 +377,15 @@ pub(crate) async fn handle_scroll_to_text(
     {
         let query = str_arg(args, "query")?.to_string();
         let strategy = parse_search_strategy(args)?;
-        let direction = match args
-            .get("direction")
-            .and_then(Value::as_str)
-            .unwrap_or("down")
-        {
-            "up" => ScrollDirection::Up,
-            _ => ScrollDirection::Down,
+        let direction = match args.get("direction") {
+            None | Some(Value::Null) => ScrollDirection::Down,
+            Some(Value::String(s)) if s == "up" => ScrollDirection::Up,
+            Some(Value::String(s)) if s == "down" => ScrollDirection::Down,
+            Some(other) => {
+                return Err(format!(
+                    "invalid argument: direction must be 'up' or 'down', got {other}"
+                ));
+            }
         };
         let max_scrolls = args
             .get("max_scrolls")
