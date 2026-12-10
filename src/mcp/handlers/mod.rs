@@ -308,10 +308,11 @@ pub(crate) fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String>
 }
 
 pub(crate) fn u32_arg(args: &Value, key: &str) -> Result<u32, String> {
-    args.get(key)
+    let val = args
+        .get(key)
         .and_then(Value::as_u64)
-        .map(|v| v as u32)
-        .ok_or_else(|| format!("missing required argument: {key}"))
+        .ok_or_else(|| format!("missing required argument: {key}"))?;
+    u32::try_from(val).map_err(|_| format!("invalid argument: {key} out of u32 range"))
 }
 
 pub(crate) fn u64_arg(args: &Value, key: &str) -> Result<u64, String> {
@@ -323,7 +324,7 @@ pub(crate) fn u64_arg(args: &Value, key: &str) -> Result<u64, String> {
 pub(crate) fn opt_u32(args: &Value, key: &str, default: u32) -> u32 {
     args.get(key)
         .and_then(Value::as_u64)
-        .map(|v| v as u32)
+        .map(|v| v.min(u32::MAX as u64) as u32)
         .unwrap_or(default)
 }
 
