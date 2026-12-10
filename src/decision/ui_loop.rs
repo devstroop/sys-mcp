@@ -448,48 +448,29 @@ pub async fn run_goal_with(
 
         // ── Execute ───────────────────────────────────────────────────
         let (action_key, target_desc) = action.describe(&candidates);
-        match &action {
-            NextAction::Click(i) => {
-                let c = &candidates[*i];
-                gui.click(c.cx.max(0) as u32, c.cy.max(0) as u32, MouseButton::Left)
-                    .await
-                    .map_err(|e| format!("click on {} failed: {e}", c.label()))?;
-            }
-            NextAction::Type(_) => {
-                let text = literal.expect("checked above");
-                let c = target.expect("Type always carries a target");
-                // Typing goes to the FOCUSED element, so focus the field the
-                // model picked first — otherwise the literal lands wherever
-                // focus happens to be, which is exactly the kind of
-                // untargeted write this loop must not do.
-                gui.click(c.cx.max(0) as u32, c.cy.max(0) as u32, MouseButton::Left)
-                    .await
-                    .map_err(|e| format!("focusing {} failed: {e}", c.label()))?;
-                gui.type_text(&text)
-                    .await
-                    .map_err(|e| format!("typing into {} failed: {e}", c.label()))?;
-            }
-            NextAction::Key(k) => {
-                gui.press_key(k)
-                    .await
-                    .map_err(|e| format!("pressing key '{k}' failed: {e}"))?;
-            }
-            NextAction::Wait => {
-                tokio::time::sleep(std::time::Duration::from_millis(WAIT_MS)).await;
-            }
-            NextAction::Stop => {
-                outcome.status = UiStatus::Stuck;
-                outcome.actions.push(TraceEntry {
-                    step,
-                    action: "stop".to_string(),
-                    target: None,
-                    note: "the decision model chose to stop".to_string(),
-                });
-                outcome.message =
-                    "The decision model chose to stop rather than take another action; the goal was not reached."
-                        .to_string();
-                return Ok(outcome);
-            }
+        if matches!(action, NextAction::Stop) {
+            outcome.status = UiStatus::Stuck;
+            outcome.actions.push(TraceEntry {
+                step,
+                action: "stop".to_string(),
+                target: None,
+                note: "the decision model chose to stop".to_string(),
+            });
+            outcome.message =
+                "The decision model chose to stop rather than take another action; the goal was not reached."
+                    .to_string();
+            return Ok(outcome);
+        }
+        if let Err(err_msg) = execute_ui_action(gui, &action, &candidates, target, literal).await {
+            outcome.status = UiStatus::Error;
+            outcome.actions.push(TraceEntry {
+                step,
+                action: action_key,
+                target: target_desc,
+                note: err_msg.clone(),
+            });
+            outcome.message = err_msg;
+            return Ok(outcome);
         }
         outcome.actions.push(TraceEntry {
             step,
@@ -534,6 +515,45 @@ pub async fn run_goal_with(
         "The step budget ({max_steps}) was exhausted without the goal being reached; the caller should re-observe and decide whether to continue with a fresh call."
     );
     Ok(outcome)
+}
+
+async fn execute_ui_action(
+    gui: &GuiClient,
+    action: &NextAction,
+    candidates: &[Candidate],
+    target: Option<&Candidate>,
+    literal: Option<String>,
+) -> Result<(), String> {
+    match action {
+        NextAction::Click(i) => {
+            let c = &candidates[*i];
+            gui.click(c.cx.max(0) as u32, c.cy.max(0) as u32, MouseButton::Left)
+                .await
+                .map_err(|e| format!("click on {} failed: {e}", c.label()))?;
+        }
+        NextAction::Type(_) => {
+            let text = literal.ok_or_else(|| "type action missing literal".to_string())?;
+            let c = target.ok_or_else(|| "type action missing target".to_string())?;
+            // Typing goes to the FOCUSED element, so focus the field first;
+            // `?` aborts before typing if focusing fails.
+            gui.click(c.cx.max(0) as u32, c.cy.max(0) as u32, MouseButton::Left)
+                .await
+                .map_err(|e| format!("focusing {} failed: {e}", c.label()))?;
+            gui.type_text(&text)
+                .await
+                .map_err(|e| format!("typing into {} failed: {e}", c.label()))?;
+        }
+        NextAction::Key(k) => {
+            gui.press_key(k)
+                .await
+                .map_err(|e| format!("pressing key '{k}' failed: {e}"))?;
+        }
+        NextAction::Wait => {
+            tokio::time::sleep(std::time::Duration::from_millis(WAIT_MS)).await;
+        }
+        NextAction::Stop => {}
+    }
+    Ok(())
 }
 
 /// Observe-only mode: report the foreground window, the bounded candidate
@@ -914,7 +934,7 @@ fn build_state(
             "wait",
             "stop",
         ],
-        "previous_actions": trace.iter().take(5).map(|t| serde_json::json!({
+        "previous_actions": trace.iter().rev().take(5).rev().map(|t| serde_json::json!({
             "step": t.step, "action": t.action, "note": t.note,
         })).collect::<Vec<_>>(),
         "rules": "Pick exactly one next action. 'type:' options send a caller-supplied literal, never model-generated text. Choose 'stop' if no offered action can safely advance the goal; choose 'wait' if the UI needs time to settle.",
