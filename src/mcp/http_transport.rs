@@ -39,9 +39,9 @@ impl HttpServer {
     }
 
     pub async fn run(&self) -> anyhow::Result<()> {
-        let addr: std::net::SocketAddr = format!("{}:{}", self.config.host, self.config.port)
-            .parse()
-            .unwrap();
+        let listener =
+            tokio::net::TcpListener::bind((self.config.host.as_str(), self.config.port)).await?;
+        let addr = listener.local_addr()?;
 
         let cors = if self.config.host == "0.0.0.0" || self.config.host == "::" {
             CorsLayer::new()
@@ -83,7 +83,6 @@ impl HttpServer {
         log::info!("sys-mcp HTTP server listening on http://{}", addr);
         log::info!("MCP endpoint: http://{}/mcp", addr);
 
-        let listener = tokio::net::TcpListener::bind(addr).await?;
         axum::serve(listener, app)
             .with_graceful_shutdown(async {
                 tokio::signal::ctrl_c().await.ok();
@@ -111,6 +110,7 @@ async fn health_handler() -> Json<Value> {
 async fn mcp_get_handler() -> Response<Body> {
     Response::builder()
         .status(StatusCode::METHOD_NOT_ALLOWED)
+        .header("Content-Type", "application/json")
         .body(Body::from(r#"{"error":"Use POST for MCP requests"}"#))
         .unwrap()
 }
@@ -121,6 +121,7 @@ async fn mcp_delete_handler(State(state): State<HttpState>, headers: HeaderMap) 
         None => {
             return Response::builder()
                 .status(StatusCode::BAD_REQUEST)
+                .header("Content-Type", "application/json")
                 .body(Body::from(r#"{"error":"Missing Mcp-Session-Id header"}"#))
                 .unwrap();
         }
@@ -139,6 +140,7 @@ async fn mcp_delete_handler(State(state): State<HttpState>, headers: HeaderMap) 
 
     Response::builder()
         .status(StatusCode::NOT_FOUND)
+        .header("Content-Type", "application/json")
         .body(Body::from(r#"{"error":"Session not found"}"#))
         .unwrap()
 }
@@ -174,9 +176,11 @@ async fn mcp_handler(
     let mcp_request: McpRequest = match serde_json::from_value(body) {
         Ok(req) => req,
         Err(e) => {
+            let err_body = serde_json::json!({ "error": format!("parse error: {e}") }).to_string();
             return Response::builder()
                 .status(StatusCode::BAD_REQUEST)
-                .body(Body::from(format!(r#"{{"error":"parse error: {}"}}"#, e)))
+                .header("Content-Type", "application/json")
+                .body(Body::from(err_body))
                 .unwrap();
         }
     };
@@ -199,12 +203,12 @@ async fn mcp_handler(
     let response_json = match serde_json::to_string(&response) {
         Ok(json) => json,
         Err(e) => {
+            let err_body =
+                serde_json::json!({ "error": format!("serialization error: {e}") }).to_string();
             return Response::builder()
                 .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .body(Body::from(format!(
-                    r#"{{"error":"serialization error: {}"}}"#,
-                    e
-                )))
+                .header("Content-Type", "application/json")
+                .body(Body::from(err_body))
                 .unwrap();
         }
     };
