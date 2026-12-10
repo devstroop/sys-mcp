@@ -59,6 +59,9 @@ pub(crate) async fn handle_screenshot_region(
         width: u32_arg(args, "width")?,
         height: u32_arg(args, "height")?,
     };
+    if region.width == 0 || region.height == 0 {
+        return Err("invalid argument: width and height must be > 0".to_string());
+    }
     let shot = client
         .screenshot_region(region)
         .await
@@ -196,7 +199,7 @@ pub(crate) async fn handle_type_text(
     client.type_text(text).await.map_err(|e| e.to_string())?;
     Ok(ToolResult::text(format!(
         "Typed {} characters.",
-        text.len()
+        text.chars().count()
     )))
 }
 
