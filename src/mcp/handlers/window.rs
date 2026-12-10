@@ -48,23 +48,52 @@ pub(crate) async fn handle_move_resize_window(
     args: &Value,
 ) -> Result<ToolResult, String> {
     let wid = u64_arg(args, "window_id")?;
+    let x_arg = args.get("x").and_then(Value::as_i64);
+    let y_arg = args.get("y").and_then(Value::as_i64);
+    let w_arg = args.get("width").and_then(Value::as_u64);
+    let h_arg = args.get("height").and_then(Value::as_u64);
 
-    if let (Some(x), Some(y)) = (
-        args.get("x").and_then(Value::as_i64),
-        args.get("y").and_then(Value::as_i64),
-    ) {
+    if x_arg.is_some() || y_arg.is_some() {
+        let (x, y) = match (x_arg, y_arg) {
+            (Some(x), Some(y)) => (x, y),
+            _ => {
+                let windows = client.list_windows().await.map_err(|e| e.to_string())?;
+                let win = windows
+                    .iter()
+                    .find(|w| w.id == wid)
+                    .ok_or_else(|| format!("Window {wid} not found"))?;
+                (x_arg.unwrap_or(win.x as i64), y_arg.unwrap_or(win.y as i64))
+            }
+        };
+        let x = i32::try_from(x).map_err(|_| "invalid argument: x out of i32 range".to_string())?;
+        let y = i32::try_from(y).map_err(|_| "invalid argument: y out of i32 range".to_string())?;
         client
-            .move_window(wid, x as i32, y as i32)
+            .move_window(wid, x, y)
             .await
             .map_err(|e| e.to_string())?;
     }
 
-    if let (Some(w), Some(h)) = (
-        args.get("width").and_then(Value::as_u64),
-        args.get("height").and_then(Value::as_u64),
-    ) {
+    if w_arg.is_some() || h_arg.is_some() {
+        let (w, h) = match (w_arg, h_arg) {
+            (Some(w), Some(h)) => (w, h),
+            _ => {
+                let windows = client.list_windows().await.map_err(|e| e.to_string())?;
+                let win = windows
+                    .iter()
+                    .find(|w| w.id == wid)
+                    .ok_or_else(|| format!("Window {wid} not found"))?;
+                (
+                    w_arg.unwrap_or(win.width as u64),
+                    h_arg.unwrap_or(win.height as u64),
+                )
+            }
+        };
+        let w =
+            u32::try_from(w).map_err(|_| "invalid argument: width out of u32 range".to_string())?;
+        let h = u32::try_from(h)
+            .map_err(|_| "invalid argument: height out of u32 range".to_string())?;
         client
-            .resize_window(wid, w as u32, h as u32)
+            .resize_window(wid, w, h)
             .await
             .map_err(|e| e.to_string())?;
     }
