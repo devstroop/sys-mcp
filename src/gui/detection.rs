@@ -211,11 +211,11 @@ fn iou(a: &(f32, f32, f32, f32, f32, usize), b: &(f32, f32, f32, f32, f32, usize
     inter / (area_a + area_b - inter + 1e-6)
 }
 
-static DETECTION_MODEL: std::sync::OnceLock<TypedRunnableModel<TypedModel>> =
+static DETECTION_MODEL: std::sync::OnceLock<std::sync::Arc<TypedRunnableModel>> =
     std::sync::OnceLock::new();
 static DETECTION_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn get_model() -> Result<&'static TypedRunnableModel<TypedModel>, String> {
+fn get_model() -> Result<&'static std::sync::Arc<TypedRunnableModel>, String> {
     if let Some(m) = DETECTION_MODEL.get() {
         return Ok(m);
     }
