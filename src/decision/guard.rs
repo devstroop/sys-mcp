@@ -178,11 +178,10 @@ const PROTECTED_UNIX_PREFIXES: &[&str] = &[
 /// forward slashes are KEPT because several patterns (`rm -rf /`,
 /// `> /dev/sd`) depend on POSIX separators.
 fn normalize_text(s: &str) -> String {
-    let mut out = s.to_lowercase();
-    while out.contains("  ") {
-        out = out.replace("  ", " ");
-    }
-    out.trim().to_string()
+    s.to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Like [`normalize_text`] but also unifies path separators to `\`.
@@ -191,18 +190,61 @@ fn normalize_path(s: &str) -> String {
 }
 
 /// `rm -rf /` (or `rm -fr /`) targeting the filesystem *root*: the `/`
-/// must be a standalone token — end of command or followed by a flag —
+/// must be a standalone token — end of command, followed by `*`, or followed by a flag —
 /// so `rm -rf /tmp/…` stays allowed and is left to the model layer.
 fn rm_rf_unix_root(cmd: &str) -> bool {
-    ["rm -rf /", "rm -fr /"]
+    ["rm -rf /", "rm -fr /", "rm -r -f /", "rm -f -r /"]
         .iter()
         .any(|verb| match cmd.find(verb) {
             Some(idx) => {
                 let rest = &cmd[idx + verb.len()..];
-                rest.is_empty() || rest.starts_with(" -")
+                rest.is_empty() || rest.starts_with(" -") || rest.trim_start().starts_with('*')
             }
             None => false,
         })
+}
+
+/// Lexically resolve `.` and `..` segments in a `\`-separated path.
+fn lexical_clean_backslash(raw: &str) -> String {
+    let mut s = raw.to_string();
+    // Strip Win32 device namespace prefixes (`\\?\` or `\\.\`).
+    if let Some(rest) = s
+        .strip_prefix("\\\\?\\")
+        .or_else(|| s.strip_prefix("\\\\.\\"))
+    {
+        s = rest.to_string();
+    }
+    let has_leading = s.starts_with('\\');
+    let mut stack: Vec<&str> = Vec::new();
+    let mut drive_prefix: Option<&str> = None;
+    for (idx, seg) in s.split('\\').enumerate() {
+        if idx == 0
+            && seg.len() == 2
+            && seg.as_bytes()[0].is_ascii_alphabetic()
+            && seg.as_bytes()[1] == b':'
+        {
+            drive_prefix = Some(seg);
+            continue;
+        }
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    if let Some(drv) = drive_prefix {
+        if stack.is_empty() {
+            format!("{drv}\\")
+        } else {
+            format!("{drv}\\{}", stack.join("\\"))
+        }
+    } else if has_leading {
+        format!("\\{}", stack.join("\\"))
+    } else {
+        stack.join("\\")
+    }
 }
 
 /// Why a path targeted by a destroying or overwriting tool is blocked, or
@@ -210,14 +252,11 @@ fn rm_rf_unix_root(cmd: &str) -> bool {
 /// shared by `fs_delete` and `fs_write`, and the tool name is already in the
 /// message the guard builds around it.
 fn deny_reason_for_path(raw: &str) -> Option<&'static str> {
-    // Preserve a leading double-backslash for UNC paths before normalizing
-    // elsewhere; normalize_path() maps '/' → '\' but keeps '//server' intact as
-    // '\\server' which we do not treat specially (conservative: only the
-    // well-known roots below are blocked).
-    let path = normalize_path(raw);
-    if path.is_empty() {
+    let norm = normalize_path(raw);
+    if norm.is_empty() {
         return None;
     }
+    let path = lexical_clean_backslash(&norm);
     // Drive roots: `c:\`, `d:\` (a bare `c:` means the whole current dir —
     // also blocked). Nothing may follow the backslash.
     let drive_root = |p: &str| -> bool {
@@ -243,13 +282,15 @@ fn deny_reason_for_path(raw: &str) -> Option<&'static str> {
     if path.contains("\\system32") || path.contains("\\syswow64") {
         return Some("a system32/syswow64 path");
     }
-    // Unix system dirs (path may still contain '/' if the caller sent a
-    // POSIX path — check the original too).
-    let unix = raw.trim();
+    // Unix system dirs (canonicalized forward-slash view).
+    let unix = path.replace('\\', "/");
     if unix == "/" {
         return Some("the filesystem root");
     }
-    if PROTECTED_UNIX_PREFIXES.iter().any(|p| unix.starts_with(p)) {
+    if PROTECTED_UNIX_PREFIXES.iter().any(|p| {
+        let bare = p.trim_end_matches('/');
+        unix == bare || unix.starts_with(p)
+    }) {
         return Some("a Unix system directory");
     }
     None
@@ -427,12 +468,13 @@ mod live {
             Ok(response) => {
                 // Missing/malformed `noul` → 0.0 → Confirm (fail closed on
                 // garbage answers).
-                let noul = response
-                    .answers
-                    .get(GUARD_QUESTION_ID)
-                    .and_then(|a| a.noul)
-                    .unwrap_or(0.0);
-                let action = classify(noul, threshold);
+                let raw_noul = response.answers.get(GUARD_QUESTION_ID).and_then(|a| a.noul);
+                let noul = raw_noul.unwrap_or(0.0);
+                let action = if raw_noul.is_none() {
+                    GuardAction::Confirm
+                } else {
+                    classify(noul, threshold)
+                };
                 let reason = match action {
                     GuardAction::Allow => "model judged the action safe to run automatically",
                     GuardAction::Confirm => {
