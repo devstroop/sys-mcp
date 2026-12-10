@@ -408,7 +408,11 @@ impl NetworkManager {
                                 "protocol": proto,
                                 "local_address": parts[3],
                                 "peer_address": parts[4],
-                                "state": if proto.starts_with("tcp") { parts[5].to_string() } else { "-".to_string() }
+                                "state": if proto.starts_with("tcp") {
+                                    parts.get(5).copied().unwrap_or("-").to_string()
+                                } else {
+                                    "-".to_string()
+                                }
                             }));
                         }
                     }
@@ -462,7 +466,7 @@ impl SystemMonitor {
                         stats.cpu_usage_percent = json.get("CPU").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
                         stats.memory_total_bytes = json.get("MemTotal").and_then(|v| v.as_u64()).unwrap_or(0);
                         let mem_free = json.get("MemFree").and_then(|v| v.as_u64()).unwrap_or(0);
-                        stats.memory_used_bytes = stats.memory_total_bytes - mem_free;
+                        stats.memory_used_bytes = stats.memory_total_bytes.saturating_sub(mem_free);
                         stats.memory_percent = if stats.memory_total_bytes > 0 {
                             (stats.memory_used_bytes as f32 / stats.memory_total_bytes as f32) * 100.0
                         } else {
@@ -470,7 +474,7 @@ impl SystemMonitor {
                         };
                         stats.disk_total_bytes = json.get("DiskTotal").and_then(|v| v.as_u64()).unwrap_or(0);
                         let disk_free = json.get("DiskFree").and_then(|v| v.as_u64()).unwrap_or(0);
-                        stats.disk_used_bytes = stats.disk_total_bytes - disk_free;
+                        stats.disk_used_bytes = stats.disk_total_bytes.saturating_sub(disk_free);
                         stats.disk_percent = if stats.disk_total_bytes > 0 {
                             (stats.disk_used_bytes as f32 / stats.disk_total_bytes as f32) * 100.0
                         } else {
@@ -499,7 +503,7 @@ impl SystemMonitor {
             if let Ok(output) = Command::new("free").args(["-b"]).output() {
                 for line in String::from_utf8_lossy(&output.stdout).lines().skip(1) {
                     let parts: Vec<&str> = line.split_whitespace().collect();
-                    if parts[0] == "Mem:" {
+                    if parts.len() >= 3 && parts[0] == "Mem:" {
                         stats.memory_total_bytes = parts[1].parse().unwrap_or(0);
                         stats.memory_used_bytes = parts[2].parse().unwrap_or(0);
                         stats.memory_percent = if stats.memory_total_bytes > 0 {
@@ -555,11 +559,22 @@ impl SystemMonitor {
 
             if let Ok(output) = Command::new("vm_stat").output() {
                 if let Ok(text) = String::from_utf8(output.stdout) {
-                    let page_size: u64 = 4096;
+                    let mut page_size: u64 = 4096;
                     let mut pages_active: u64 = 0;
                     let mut pages_wired: u64 = 0;
                     let mut pages_compressed: u64 = 0;
                     for line in text.lines() {
+                        if let Some(rest) =
+                            line.strip_prefix("Mach Virtual Memory Statistics: (page size of ")
+                        {
+                            if let Some(num_str) = rest.split_whitespace().next() {
+                                if let Ok(ps) = num_str.parse::<u64>() {
+                                    if ps > 0 {
+                                        page_size = ps;
+                                    }
+                                }
+                            }
+                        }
                         if let Some(val) = line
                             .strip_prefix("Pages active:")
                             .or_else(|| line.strip_prefix("Pages active:"))
@@ -672,14 +687,14 @@ impl SystemMonitor {
 
         #[cfg(target_os = "macos")]
         {
-            if let Ok(output) = Command::new("df").args(["-k"]).output() {
+            if let Ok(output) = Command::new("df").args(["-kP"]).output() {
                 for line in String::from_utf8_lossy(&output.stdout).lines().skip(1) {
                     let parts: Vec<&str> = line.split_whitespace().collect();
                     if parts.len() >= 6 {
                         let total_kb: u64 = parts[1].parse().unwrap_or(0);
                         let used_kb: u64 = parts[2].parse().unwrap_or(0);
                         let free_kb: u64 = parts[3].parse().unwrap_or(0);
-                        let mount = parts[5].to_string();
+                        let mount = parts[5..].join(" ");
 
                         drives.push(serde_json::json!({
                             "mount": mount,
