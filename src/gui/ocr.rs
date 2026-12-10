@@ -63,7 +63,8 @@ pub struct OcrResult {
 
 // ─── Engine singleton ──────────────────────────────────────────────────────
 
-static OCR_ENGINE: OnceLock<Result<OcrEngine, String>> = OnceLock::new();
+static OCR_ENGINE: OnceLock<OcrEngine> = OnceLock::new();
+static OCR_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn models_dir() -> PathBuf {
     let mut dir = dirs_next::cache_dir().unwrap_or_else(|| PathBuf::from("."));
@@ -100,27 +101,38 @@ fn ensure_model(name: &str) -> Result<PathBuf, GuiError> {
 }
 
 fn get_engine() -> Result<&'static OcrEngine, GuiError> {
-    let result = OCR_ENGINE.get_or_init(|| {
-        let det_path = ensure_model("text-detection.onnx").map_err(|e| e.to_string())?;
-        let rec_path = ensure_model("text-recognition.onnx").map_err(|e| e.to_string())?;
-
-        let detection_model =
-            Model::load_file(det_path).map_err(|e| format!("load detection model: {e}"))?;
-        let recognition_model =
-            Model::load_file(rec_path).map_err(|e| format!("load recognition model: {e}"))?;
-
-        OcrEngine::new(OcrEngineParams {
-            detection_model: Some(detection_model),
-            recognition_model: Some(recognition_model),
-            ..Default::default()
-        })
-        .map_err(|e| format!("init OCR engine: {e}"))
-    });
-
-    match result {
-        Ok(engine) => Ok(engine),
-        Err(e) => Err(GuiError::OcrError(format!("OCR engine init failed: {e}"))),
+    if let Some(engine) = OCR_ENGINE.get() {
+        return Ok(engine);
     }
+
+    let _guard = OCR_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(engine) = OCR_ENGINE.get() {
+        return Ok(engine);
+    }
+
+    let det_path = ensure_model("text-detection.onnx")?;
+    let rec_path = ensure_model("text-recognition.onnx")?;
+
+    let detection_model = Model::load_file(det_path).map_err(|e| {
+        GuiError::OcrError(format!("OCR engine init failed: load detection model: {e}"))
+    })?;
+    let recognition_model = Model::load_file(rec_path).map_err(|e| {
+        GuiError::OcrError(format!(
+            "OCR engine init failed: load recognition model: {e}"
+        ))
+    })?;
+
+    let engine = OcrEngine::new(OcrEngineParams {
+        detection_model: Some(detection_model),
+        recognition_model: Some(recognition_model),
+        ..Default::default()
+    })
+    .map_err(|e| GuiError::OcrError(format!("OCR engine init failed: {e}")))?;
+
+    let _ = OCR_ENGINE.set(engine);
+    OCR_ENGINE
+        .get()
+        .ok_or_else(|| GuiError::OcrError("OCR engine init failed unexpectedly".to_string()))
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -543,12 +555,18 @@ pub fn compress_screenshot(
     quality: u8,
     scale: f32,
 ) -> Result<(String, u32, u32), GuiError> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(GuiError::InvalidArgument(format!(
+            "scale must be finite and > 0, got {scale}"
+        )));
+    }
+
     let img = image::load_from_memory(&screenshot.data)
         .map_err(|e| GuiError::OcrError(format!("decode screenshot: {e}")))?;
 
     let (new_w, new_h) = if (scale - 1.0).abs() > 0.01 {
-        let w = (screenshot.width as f32 * scale) as u32;
-        let h = (screenshot.height as f32 * scale) as u32;
+        let w = ((screenshot.width as f32 * scale) as u32).max(1);
+        let h = ((screenshot.height as f32 * scale) as u32).max(1);
         (w, h)
     } else {
         (screenshot.width, screenshot.height)
