@@ -55,7 +55,7 @@ impl RateLimiter {
     }
 
     fn check(&self, key: &str) -> bool {
-        let mut buckets = self.buckets.lock().unwrap();
+        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let bucket = buckets.entry(key.to_string()).or_default();
         bucket.retain(|t| now.duration_since(*t) < self.window);
@@ -79,11 +79,32 @@ pub struct WebState {
 type SharedState = Arc<WebState>;
 
 #[cfg(feature = "web-preview")]
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let len_diff = ab.len() ^ bb.len();
+    let mut acc = len_diff;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        acc |= (x ^ y) as usize;
+    }
+    acc == 0
+}
+
+#[cfg(feature = "web-preview")]
 #[allow(clippy::result_large_err)]
 fn check_token(state: &WebState, query: &TokenQuery) -> Result<(), Response> {
     match &query.token {
-        Some(t) if t == &state.token => Ok(()),
-        _ => Err((StatusCode::UNAUTHORIZED, "invalid or missing token").into_response()),
+        Some(t) if constant_time_eq(t, &state.token) => Ok(()),
+        _ => {
+            if !state.rate_limiter.check("unauth") {
+                return Err((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate limit exceeded, try again later",
+                )
+                    .into_response());
+            }
+            Err((StatusCode::UNAUTHORIZED, "invalid or missing token").into_response())
+        }
     }
 }
 
