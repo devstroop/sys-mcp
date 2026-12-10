@@ -149,15 +149,22 @@ impl PtyManager {
     }
 
     pub async fn close(&self, terminal_id: &str) -> Result<(), TerminalError> {
-        let mut terminals = self.terminals.write().await;
+        let terminal = {
+            let mut terminals = self.terminals.write().await;
+            terminals.remove(terminal_id)
+        };
 
-        if let Some(terminal) = terminals.remove(terminal_id) {
-            let mut state = terminal.lock().await;
-            if let Err(e) = state.child.kill() {
-                tracing::warn!("Error killing terminal process {}: {}", terminal_id, e);
-            }
-            let _ = state.child.wait();
-            tracing::info!("Terminal {} closed", terminal_id);
+        if let Some(terminal) = terminal {
+            let tid = terminal_id.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut state = terminal.blocking_lock();
+                if let Err(e) = state.child.kill() {
+                    tracing::warn!("Error killing terminal process {}: {}", tid, e);
+                }
+                let _ = state.child.wait();
+                tracing::info!("Terminal {} closed", tid);
+            })
+            .await;
             Ok(())
         } else {
             Err(TerminalError::NotFound(terminal_id.to_string()))
