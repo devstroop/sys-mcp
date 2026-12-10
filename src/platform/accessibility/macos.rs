@@ -3,7 +3,7 @@ use std::ffi::c_void;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use core_foundation::base::{CFIndex, CFType, TCFType};
+use core_foundation::base::{CFIndex, CFType, CFTypeID, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::CFDictionary;
 use core_foundation::number::CFNumber;
@@ -45,6 +45,43 @@ extern "C" {
     fn CFArrayGetValueAtIndex(array: *const c_void, index: CFIndex) -> *mut c_void;
     fn CFRetain(obj: *const c_void) -> *mut c_void;
     fn CFRelease(obj: *const c_void);
+    fn CFGetTypeID(cf: *const c_void) -> CFTypeID;
+    fn AXValueGetTypeID() -> CFTypeID;
+    fn AXValueGetValue(value: *const c_void, value_type: i32, value_ptr: *mut c_void) -> bool;
+}
+
+const K_AX_VALUE_CGPOINT_TYPE: i32 = 1;
+const K_AX_VALUE_CGSIZE_TYPE: i32 = 2;
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct AxPoint {
+    x: f64,
+    y: f64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct AxSize {
+    width: f64,
+    height: f64,
+}
+
+/// RAII wrapper for a retained CF/AX object pointer.
+struct AxRef(*mut c_void);
+
+impl AxRef {
+    fn as_ptr(&self) -> *const c_void {
+        self.0 as *const c_void
+    }
+}
+
+impl Drop for AxRef {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CFRelease(self.0 as *const c_void) };
+        }
+    }
 }
 
 impl PlatformAccessibility {
@@ -56,12 +93,19 @@ impl PlatformAccessibility {
 
     fn get_ax_focused_app() -> Result<u32, GuiError> {
         unsafe {
-            let workspace: *mut objc::runtime::Object = msg_send![class!(NSWorkspace), alloc];
-            let workspace: *mut objc::runtime::Object = msg_send![workspace, init];
+            let workspace: *mut objc::runtime::Object =
+                msg_send![class!(NSWorkspace), sharedWorkspace];
+            if workspace.is_null() {
+                return Err(GuiError::PlatformError(
+                    "NSWorkspace.sharedWorkspace returned nil".into(),
+                ));
+            }
             let app: *mut objc::runtime::Object = msg_send![workspace, frontmostApplication];
+            if app.is_null() {
+                return Err(GuiError::PlatformError("No frontmost application".into()));
+            }
             let pid: i32 = msg_send![app, processIdentifier];
-            let _: () = msg_send![workspace, release];
-            Ok(pid as u32)
+            Ok(pid.max(0) as u32)
         }
     }
 
@@ -77,7 +121,7 @@ impl PlatformAccessibility {
         }
     }
 
-    fn get_ax_windows(app: *const c_void) -> Result<Vec<*mut c_void>, GuiError> {
+    fn get_ax_windows(app: *const c_void) -> Result<Vec<AxRef>, GuiError> {
         unsafe {
             let attr = CFString::new("AXWindows");
             let mut windows_ref: *mut c_void = std::ptr::null_mut();
@@ -95,7 +139,7 @@ impl PlatformAccessibility {
             for i in 0..count {
                 let win = CFArrayGetValueAtIndex(windows_ref, i);
                 if !win.is_null() {
-                    windows.push(win);
+                    windows.push(AxRef(CFRetain(win as *const c_void)));
                 }
             }
             CFRelease(windows_ref);
@@ -103,7 +147,7 @@ impl PlatformAccessibility {
         }
     }
 
-    fn get_ax_children(element: *const c_void) -> Result<Vec<*mut c_void>, GuiError> {
+    fn get_ax_children(element: *const c_void) -> Result<Vec<AxRef>, GuiError> {
         unsafe {
             let attr = CFString::new("AXChildren");
             let mut children_ref: *mut c_void = std::ptr::null_mut();
@@ -121,7 +165,7 @@ impl PlatformAccessibility {
             for i in 0..count {
                 let child = CFArrayGetValueAtIndex(children_ref, i);
                 if !child.is_null() {
-                    children.push(child);
+                    children.push(AxRef(CFRetain(child as *const c_void)));
                 }
             }
             CFRelease(children_ref);
@@ -138,10 +182,12 @@ impl PlatformAccessibility {
                 &mut val_ref,
             );
             if result == 0 && !val_ref.is_null() {
-                let cf_str = CFString::wrap_under_get_rule(val_ref as *mut _);
-                let s = cf_str.to_string();
-                if !s.is_empty() {
-                    return Some(s);
+                let cf_val = CFType::wrap_under_create_rule(val_ref as *const _);
+                if let Some(cf_str) = cf_val.downcast::<CFString>() {
+                    let s = cf_str.to_string();
+                    if !s.is_empty() {
+                        return Some(s);
+                    }
                 }
             }
             None
@@ -158,8 +204,8 @@ impl PlatformAccessibility {
                 &mut val_ref,
             );
             if result == 0 && !val_ref.is_null() {
-                let num = CFNumber::wrap_under_get_rule(val_ref as *mut _);
-                num.to_f64()
+                let cf_val = CFType::wrap_under_create_rule(val_ref as *const _);
+                cf_val.downcast::<CFNumber>().and_then(|n| n.to_f64())
             } else {
                 None
             }
@@ -175,8 +221,10 @@ impl PlatformAccessibility {
                 &mut val_ref,
             );
             if result == 0 && !val_ref.is_null() {
-                let boolean = CFBoolean::wrap_under_get_rule(val_ref as *mut _);
-                return Some(boolean == CFBoolean::true_value());
+                let cf_val = CFType::wrap_under_create_rule(val_ref as *const _);
+                if let Some(boolean) = cf_val.downcast::<CFBoolean>() {
+                    return Some(boolean == CFBoolean::true_value());
+                }
             }
             None
         }
@@ -192,8 +240,23 @@ impl PlatformAccessibility {
                 &mut val_ref,
             );
             if result == 0 && !val_ref.is_null() {
-                let dict = CFDictionary::<CFString, CFType>::wrap_under_get_rule(val_ref as *mut _);
-                return dict_to_point(&dict);
+                let cf_val = CFType::wrap_under_create_rule(val_ref as *const _);
+                if CFGetTypeID(cf_val.as_CFTypeRef()) == AXValueGetTypeID() {
+                    let mut pt = AxPoint::default();
+                    if AXValueGetValue(
+                        cf_val.as_CFTypeRef(),
+                        K_AX_VALUE_CGPOINT_TYPE,
+                        &mut pt as *mut AxPoint as *mut c_void,
+                    ) {
+                        return Some((pt.x, pt.y));
+                    }
+                }
+                if let Some(d) = cf_val.downcast::<CFDictionary>() {
+                    let dict = CFDictionary::<CFString, CFType>::wrap_under_get_rule(
+                        d.as_concrete_TypeRef() as *mut _,
+                    );
+                    return dict_to_point(&dict);
+                }
             }
             None
         }
@@ -209,8 +272,23 @@ impl PlatformAccessibility {
                 &mut val_ref,
             );
             if result == 0 && !val_ref.is_null() {
-                let dict = CFDictionary::<CFString, CFType>::wrap_under_get_rule(val_ref as *mut _);
-                return dict_to_size(&dict);
+                let cf_val = CFType::wrap_under_create_rule(val_ref as *const _);
+                if CFGetTypeID(cf_val.as_CFTypeRef()) == AXValueGetTypeID() {
+                    let mut sz = AxSize::default();
+                    if AXValueGetValue(
+                        cf_val.as_CFTypeRef(),
+                        K_AX_VALUE_CGSIZE_TYPE,
+                        &mut sz as *mut AxSize as *mut c_void,
+                    ) {
+                        return Some((sz.width, sz.height));
+                    }
+                }
+                if let Some(d) = cf_val.downcast::<CFDictionary>() {
+                    let dict = CFDictionary::<CFString, CFType>::wrap_under_get_rule(
+                        d.as_concrete_TypeRef() as *mut _,
+                    );
+                    return dict_to_size(&dict);
+                }
             }
             None
         }
@@ -314,8 +392,10 @@ impl PlatformAccessibility {
         let mut children = Vec::new();
         if depth > 0 {
             if let Ok(child_refs) = Self::get_ax_children(element) {
-                for child_ref in child_refs {
-                    if let Ok(node) = self.build_ax_node(child_ref, depth - 1) {
+                for child_ref in &child_refs {
+                    // `child_ref` stays alive across the synchronous `build_ax_node`
+                    // call, which `CFRetain`s its own ref into `self.cache`.
+                    if let Ok(node) = self.build_ax_node(child_ref.as_ptr(), depth - 1) {
                         children.push(node);
                     }
                 }
@@ -369,11 +449,12 @@ impl PlatformAccessibility {
         let windows = Self::get_ax_windows(app)?;
 
         if let Some(ax_win) = windows.first() {
-            let node = self.build_ax_node(*ax_win, depth)?;
+            // `ax_win` stays alive across the synchronous `build_ax_node` call.
+            let node = self.build_ax_node(ax_win.as_ptr(), depth);
             unsafe {
                 CFRelease(app as *const c_void);
             }
-            return Ok(node);
+            return node;
         }
 
         unsafe {

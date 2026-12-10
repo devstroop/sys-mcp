@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 
 use core_foundation::array::CFArray;
-use core_foundation::base::{CFIndex, CFType, TCFType};
+use core_foundation::base::{CFIndex, CFType, CFTypeID, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::CFDictionary;
 use core_foundation::number::CFNumber;
@@ -118,12 +118,19 @@ impl PlatformWindowManager {
 
     fn get_frontmost_pid(&self) -> Result<u32, GuiError> {
         unsafe {
-            let workspace: *mut objc::runtime::Object = msg_send![class!(NSWorkspace), alloc];
-            let workspace: *mut objc::runtime::Object = msg_send![workspace, init];
+            let workspace: *mut objc::runtime::Object =
+                msg_send![class!(NSWorkspace), sharedWorkspace];
+            if workspace.is_null() {
+                return Err(GuiError::PlatformError(
+                    "NSWorkspace.sharedWorkspace returned nil".into(),
+                ));
+            }
             let app: *mut objc::runtime::Object = msg_send![workspace, frontmostApplication];
+            if app.is_null() {
+                return Err(GuiError::PlatformError("No frontmost application".into()));
+            }
             let pid: i32 = msg_send![app, processIdentifier];
-            let _: () = msg_send![workspace, release];
-            Ok(pid as u32)
+            Ok(pid.max(0) as u32)
         }
     }
 
@@ -181,8 +188,10 @@ impl PlatformWindowManager {
             if result != 0 || val_ref.is_null() {
                 return Err(GuiError::PlatformError("AX attribute not found".into()));
             }
-            let num = CFNumber::wrap_under_get_rule(val_ref as *mut _);
-            num.to_i32()
+            let cf_val = CFType::wrap_under_create_rule(val_ref as *const _);
+            cf_val
+                .downcast::<CFNumber>()
+                .and_then(|num| num.to_i32())
                 .ok_or(GuiError::PlatformError("AX attribute not a number".into()))
         }
     }
@@ -314,6 +323,7 @@ impl PlatformWindowManager {
 
             let count: CFIndex = CFArrayGetCount(windows_ref);
             let mut found = false;
+            let mut callback_err: Option<GuiError> = None;
 
             for i in 0..count {
                 let ax_win = CFArrayGetValueAtIndex(windows_ref, i);
@@ -323,13 +333,20 @@ impl PlatformWindowManager {
 
                 let wid = ax_get_window_id(ax_win);
                 if wid as u64 == window_id {
-                    f(ax_win)?;
-                    found = true;
+                    if let Err(e) = f(ax_win) {
+                        callback_err = Some(e);
+                    } else {
+                        found = true;
+                    }
                     break;
                 }
             }
 
             CFRelease(windows_ref);
+
+            if let Some(e) = callback_err {
+                return Err(e);
+            }
 
             if !found {
                 return Err(GuiError::PlatformError(format!(
@@ -438,8 +455,10 @@ impl PlatformWindowManager {
                     &mut val_ref,
                 );
                 if r == 0 && !val_ref.is_null() {
-                    let cf_str = CFString::wrap_under_get_rule(val_ref as *mut _);
-                    result = Ok(cf_str.to_string());
+                    let cf_val = CFType::wrap_under_create_rule(val_ref as *const _);
+                    if let Some(cf_str) = cf_val.downcast::<CFString>() {
+                        result = Ok(cf_str.to_string());
+                    }
                 }
             }
             Ok(())
@@ -466,12 +485,31 @@ impl PlatformWindowManager {
                     position_attr.as_concrete_TypeRef() as *const c_void,
                     &mut pos_ref,
                 ) == 0
+                    && !pos_ref.is_null()
                 {
-                    let pos_dict =
-                        CFDictionary::<CFString, CFType>::wrap_under_get_rule(pos_ref as *mut _);
-                    if let Some((px, py)) = dict_to_point(&pos_dict) {
-                        region.x = px as u32;
-                        region.y = py as u32;
+                    let cf_val = CFType::wrap_under_create_rule(pos_ref as *const _);
+                    let point = if CFGetTypeID(cf_val.as_CFTypeRef()) == AXValueGetTypeID() {
+                        let mut pt = AxPoint::default();
+                        if AXValueGetValue(
+                            cf_val.as_CFTypeRef(),
+                            K_AX_VALUE_CGPOINT_TYPE,
+                            &mut pt as *mut AxPoint as *mut c_void,
+                        ) {
+                            Some((pt.x, pt.y))
+                        } else {
+                            None
+                        }
+                    } else {
+                        cf_val.downcast::<CFDictionary>().and_then(|d| {
+                            let dict = CFDictionary::<CFString, CFType>::wrap_under_get_rule(
+                                d.as_concrete_TypeRef() as *mut _,
+                            );
+                            dict_to_point(&dict)
+                        })
+                    };
+                    if let Some((px, py)) = point {
+                        region.x = px.max(0.0) as u32;
+                        region.y = py.max(0.0) as u32;
                     }
                 }
 
@@ -481,12 +519,31 @@ impl PlatformWindowManager {
                     size_attr.as_concrete_TypeRef() as *const c_void,
                     &mut size_ref,
                 ) == 0
+                    && !size_ref.is_null()
                 {
-                    let size_dict =
-                        CFDictionary::<CFString, CFType>::wrap_under_get_rule(size_ref as *mut _);
-                    if let Some((sw, sh)) = dict_to_size(&size_dict) {
-                        region.width = sw as u32;
-                        region.height = sh as u32;
+                    let cf_val = CFType::wrap_under_create_rule(size_ref as *const _);
+                    let size = if CFGetTypeID(cf_val.as_CFTypeRef()) == AXValueGetTypeID() {
+                        let mut sz = AxSize::default();
+                        if AXValueGetValue(
+                            cf_val.as_CFTypeRef(),
+                            K_AX_VALUE_CGSIZE_TYPE,
+                            &mut sz as *mut AxSize as *mut c_void,
+                        ) {
+                            Some((sz.width, sz.height))
+                        } else {
+                            None
+                        }
+                    } else {
+                        cf_val.downcast::<CFDictionary>().and_then(|d| {
+                            let dict = CFDictionary::<CFString, CFType>::wrap_under_get_rule(
+                                d.as_concrete_TypeRef() as *mut _,
+                            );
+                            dict_to_size(&dict)
+                        })
+                    };
+                    if let Some((sw, sh)) = size {
+                        region.width = sw.max(0.0) as u32;
+                        region.height = sh.max(0.0) as u32;
                     }
                 }
             }
@@ -573,8 +630,11 @@ fn ax_get_window_id(ax_win: *mut c_void) -> u32 {
             &mut wid_ref,
         );
         if result == 0 && !wid_ref.is_null() {
-            let num = CFNumber::wrap_under_get_rule(wid_ref as *mut _);
-            num.to_i32().unwrap_or(0) as u32
+            let cf_val = CFType::wrap_under_create_rule(wid_ref as *const _);
+            cf_val
+                .downcast::<CFNumber>()
+                .and_then(|num| num.to_i32())
+                .unwrap_or(0) as u32
         } else {
             0
         }
@@ -597,4 +657,24 @@ extern "C" {
     fn CFArrayGetCount(array: *const c_void) -> CFIndex;
     fn CFArrayGetValueAtIndex(array: *const c_void, index: CFIndex) -> *mut c_void;
     fn CFRelease(obj: *const c_void);
+    fn CFGetTypeID(cf: *const c_void) -> CFTypeID;
+    fn AXValueGetTypeID() -> CFTypeID;
+    fn AXValueGetValue(value: *const c_void, value_type: i32, value_ptr: *mut c_void) -> bool;
+}
+
+const K_AX_VALUE_CGPOINT_TYPE: i32 = 1;
+const K_AX_VALUE_CGSIZE_TYPE: i32 = 2;
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct AxPoint {
+    x: f64,
+    y: f64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct AxSize {
+    width: f64,
+    height: f64,
 }

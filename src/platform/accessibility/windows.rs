@@ -100,8 +100,15 @@ impl PlatformAccessibility {
         }
 
         let automation: IUIAutomation = unsafe {
-            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-                .map_err(|e| GuiError::PlatformError(format!("UIAutomation create failed: {e}")))?
+            match CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) {
+                Ok(a) => a,
+                Err(e) => {
+                    CoUninitialize();
+                    return Err(GuiError::PlatformError(format!(
+                        "UIAutomation create failed: {e}"
+                    )));
+                }
+            }
         };
 
         Ok(Self {
@@ -138,8 +145,8 @@ impl PlatformAccessibility {
                 Some(r) => (
                     r.left,
                     r.top,
-                    (r.right - r.left) as u32,
-                    (r.bottom - r.top) as u32,
+                    (r.right - r.left).max(0) as u32,
+                    (r.bottom - r.top).max(0) as u32,
                 ),
                 None => (0, 0, 0, 0),
             }
