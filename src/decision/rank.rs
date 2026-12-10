@@ -151,11 +151,13 @@ pub async fn rank(
         // question says WHICH block it is about — which silently reduces
         // ranking to noise. So each question carries its own block text, and
         // the shared state carries only the goal.
+        let redacted_question = crate::decision::redact::redact(question);
         let state = serde_json::json!({ "goal": question });
         let (state, _redacted) = redact_value(&state);
 
         let mut questions: BTreeMap<String, Question> = BTreeMap::new();
         for (i, block) in batch.iter().enumerate() {
+            let redacted_block = crate::decision::redact::redact(block);
             questions.insert(
                 format!("b{i}"),
                 Question {
@@ -164,7 +166,7 @@ pub async fn rank(
                     // alone makes any mention of it look relevant.
                     instructions: format!(
                         "Does this text contain information that helps answer the goal?\n\n\
-                         Goal: {question}\n\nText:\n{block}"
+                         Goal: {redacted_question}\n\nText:\n{redacted_block}"
                     ),
                     criteria: Some(Criteria::Map(
                         [

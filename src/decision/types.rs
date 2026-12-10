@@ -169,7 +169,36 @@ pub fn parse_and_validate(args: &Value) -> Result<ValidatedDecision, String> {
         questions.insert(id.clone(), q);
     }
 
-    let (state, redacted) = redact_value(raw_state);
+    let (state, mut redacted) = redact_value(raw_state);
+    for q in questions.values_mut() {
+        let clean_inst = crate::decision::redact::redact(&q.instructions);
+        if clean_inst != q.instructions {
+            q.instructions = clean_inst;
+            redacted = true;
+        }
+        if let Some(ref mut criteria) = q.criteria {
+            match criteria {
+                Criteria::Scale(items) => {
+                    for item in items.iter_mut() {
+                        let clean = crate::decision::redact::redact(item);
+                        if clean != *item {
+                            *item = clean;
+                            redacted = true;
+                        }
+                    }
+                }
+                Criteria::Map(map) => {
+                    for val in map.values_mut() {
+                        let clean = crate::decision::redact::redact(val);
+                        if clean != *val {
+                            *val = clean;
+                            redacted = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     Ok(ValidatedDecision {
         model,

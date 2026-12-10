@@ -84,6 +84,19 @@ pub fn redact_value(value: &Value) -> (Value, bool) {
             let out = map
                 .iter()
                 .map(|(k, v)| {
+                    if key_is_secret(&k.to_ascii_lowercase()) {
+                        match v {
+                            Value::String(s) if !s.is_empty() && s != MASK => {
+                                changed = true;
+                                return (k.clone(), Value::String(MASK.to_string()));
+                            }
+                            Value::Number(_) | Value::Bool(_) => {
+                                changed = true;
+                                return (k.clone(), Value::String(MASK.to_string()));
+                            }
+                            _ => {}
+                        }
+                    }
                     let (v, c) = redact_value(v);
                     changed |= c;
                     (k.clone(), v)
@@ -167,16 +180,17 @@ fn redact_pairs(input: &str) -> String {
         if v >= chars.len() {
             break;
         }
-        if chars[v] == '"' {
-            // Quoted value (JSON form): mask the string contents, keep the
-            // quotes so surrounding JSON stays valid.
+        if chars[v] == '"' || chars[v] == '\'' {
+            // Quoted value (JSON or shell form): mask the string contents,
+            // keep the quotes so surrounding syntax stays valid.
+            let quote = chars[v];
             let mut end = v + 1;
             while end < chars.len() {
                 if chars[end] == '\\' && end + 1 < chars.len() {
                     end += 2;
                     continue;
                 }
-                if chars[end] == '"' {
+                if chars[end] == quote {
                     break;
                 }
                 end += 1;
@@ -230,7 +244,7 @@ fn redact_prefixed_tokens(input: &str) -> String {
             && lower[i] == 's'
             && lower[i + 1] == 'k'
             && orig[i + 2] == '-';
-        // `Bearer ` prefix (case-insensitive).
+        // `Bearer ` / `Basic ` prefix (case-insensitive).
         let is_bearer = at_boundary
             && i + 6 < orig.len()
             && lower[i] == 'b'
@@ -240,10 +254,30 @@ fn redact_prefixed_tokens(input: &str) -> String {
             && lower[i + 4] == 'e'
             && lower[i + 5] == 'r'
             && orig[i + 6] == ' ';
+        let is_basic = at_boundary
+            && i + 5 < orig.len()
+            && lower[i] == 'b'
+            && lower[i + 1] == 'a'
+            && lower[i + 2] == 's'
+            && lower[i + 3] == 'i'
+            && lower[i + 4] == 'c'
+            && orig[i + 5] == ' ';
+        // GitHub (`ghp_`, `github_pat_`), Slack (`xoxb-`), AWS (`AKIA`).
+        let slice_lower: String = lower[i..orig.len().min(i + 11)].iter().collect();
         let (token_start, min_body) = if is_sk {
             (i + 3, SK_MIN_BODY)
         } else if is_bearer {
             (i + 7, 8)
+        } else if is_basic {
+            (i + 6, 8)
+        } else if at_boundary && slice_lower.starts_with("github_pat_") {
+            (i + 11, 16)
+        } else if at_boundary
+            && (slice_lower.starts_with("ghp_") || slice_lower.starts_with("xoxb-"))
+        {
+            (i + 4, 12)
+        } else if at_boundary && slice_lower.starts_with("akia") {
+            (i + 4, 16)
         } else {
             i += 1;
             continue;
