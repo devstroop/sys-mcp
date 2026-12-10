@@ -381,6 +381,8 @@ impl GuiClient {
         }
         #[cfg(feature = "ocr")]
         capabilities.push("ocr".to_string());
+        #[cfg(feature = "detection")]
+        capabilities.push("detection".to_string());
 
         let os_version = get_os_version();
 
