@@ -29,6 +29,7 @@ pub(crate) async fn handle_shell_exec(
     let output_buffer: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
     let output_buffer_clone = output_buffer.clone();
 
+    const MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
     let handle = PTY_MANAGER
         .spawn(
             session_id.clone(),
@@ -37,19 +38,27 @@ pub(crate) async fn handle_shell_exec(
             cwd.map(String::from),
             vec![],
             move |data| {
-                let mut buf = output_buffer_clone.lock().unwrap();
-                buf.extend(data);
+                let mut buf = output_buffer_clone
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if buf.len() < MAX_OUTPUT_BYTES {
+                    let remaining = MAX_OUTPUT_BYTES - buf.len();
+                    buf.extend_from_slice(&data[..data.len().min(remaining)]);
+                }
             },
         )
         .await
         .map_err(|e| format!("Failed to spawn terminal: {}", e))?;
 
     // Send command with newline
-    handle
+    if let Err(e) = handle
         .input_tx
         .send(format!("{}\n", command).into_bytes())
         .await
-        .map_err(|e| format!("Failed to send command: {}", e))?;
+    {
+        let _ = PTY_MANAGER.close(&session_id).await;
+        return Err(format!("Failed to send command: {}", e));
+    }
 
     // Wait for the command to actually finish producing output instead of
     // sleeping a fixed amount: poll the shared buffer until it has been quiet
@@ -61,7 +70,10 @@ pub(crate) async fn handle_shell_exec(
     const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
     let started = std::time::Instant::now();
-    let mut last_len = output_buffer.lock().unwrap().len();
+    let mut last_len = output_buffer
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len();
     let mut last_change = std::time::Instant::now();
     loop {
         if started.elapsed() >= MAX_WAIT {
@@ -70,7 +82,10 @@ pub(crate) async fn handle_shell_exec(
             break;
         }
         tokio::time::sleep(POLL_INTERVAL).await;
-        let len = output_buffer.lock().unwrap().len();
+        let len = output_buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
         if len != last_len {
             last_len = len;
             last_change = std::time::Instant::now();
