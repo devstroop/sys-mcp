@@ -617,10 +617,11 @@ impl VisionCapability for LocalBackend {
             let matches = self
                 .find_image(template_encoded.clone(), precision, region)
                 .await?;
-            if !matches.is_empty() || start.elapsed() + poll > timeout {
-                return Ok((matches, start.elapsed().as_millis() as u64));
+            let elapsed = start.elapsed();
+            if !matches.is_empty() || elapsed >= timeout {
+                return Ok((matches, elapsed.as_millis() as u64));
             }
-            tokio::time::sleep(poll).await;
+            tokio::time::sleep(poll.min(timeout - elapsed)).await;
         }
     }
 }
